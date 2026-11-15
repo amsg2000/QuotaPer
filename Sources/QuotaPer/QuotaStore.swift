@@ -17,10 +17,13 @@ final class QuotaStore: ObservableObject {
         "Antigravity": fetchAntigravity,
     ]
 
-    // Seconds between fetches for every provider (the cloud endpoints rate-limit aggressively).
-    private let interval: TimeInterval = 60
+    // Seconds between fetches. The cloud endpoints rate-limit aggressively, so while a provider's app
+    // is closed (nothing on this Mac is using its quota) it is checked less often.
+    private let activeInterval: TimeInterval = 60
+    private let idleInterval: TimeInterval = 300
     private var nextAllowed: [String: Date] = [:]
     private var backoff: [String: TimeInterval] = [:]
+    private var active: [String: Bool] = [:]
 
     /// Ring fill: the main usage of the first provider that has data (Claude, then ChatGPT, ...).
     var iconProgress: Double? {
@@ -64,6 +67,17 @@ final class QuotaStore: ObservableObject {
         refreshing = true
         defer { refreshing = false }
 
+        for name in fetchers.keys {
+            let now = await isProviderActive(name)
+            if now, active[name] == false {
+                // The app was just opened (and has likely refreshed its login): check right away.
+                nextAllowed[name] = nil
+                backoff[name] = nil
+            }
+            active[name] = now
+            if let i = states.firstIndex(where: { $0.id == name }) { states[i].idle = !now }
+        }
+
         await withTaskGroup(of: Void.self) { group in
             for (name, fetch) in fetchers {
                 if !force, let t = nextAllowed[name], t > Date() { continue }
@@ -81,6 +95,8 @@ final class QuotaStore: ObservableObject {
 
     private func apply(_ name: String, _ result: Result<FetchResult, Error>) {
         guard let i = states.firstIndex(where: { $0.id == name }) else { return }
+        let interval = active[name] == false ? idleInterval : activeInterval
+        states[i].retryAt = nil
         switch result {
         case .success(let r):
             states[i].windows = r.windows
@@ -96,11 +112,15 @@ final class QuotaStore: ObservableObject {
                 states[i].windows = loadCache(name)?.windows.filter(\.isCurrent) ?? []
                 states[i].error = nil
                 states[i].closed = true
+                nextAllowed[name] = Date().addingTimeInterval(interval)
             } else {
-                if case ProviderError.rateLimited = e {
-                    let b = min((backoff[name] ?? 60) * 2, 900)   // 2m, 4m ... capped at 15m
-                    backoff[name] = b
-                    nextAllowed[name] = Date().addingTimeInterval(b)
+                if case ProviderError.rateLimited(let after) = e {
+                    // Wait as long as the server asks; without a Retry-After: 1m, 2m, 4m ... capped at 10m.
+                    let wait = after.map { min(max($0, 30), 3600) } ?? min((backoff[name] ?? 30) * 2, 600)
+                    backoff[name] = wait
+                    let next = Date().addingTimeInterval(wait + .random(in: 0...15))
+                    nextAllowed[name] = next
+                    states[i].retryAt = next
                 } else {
                     nextAllowed[name] = Date().addingTimeInterval(interval)
                 }

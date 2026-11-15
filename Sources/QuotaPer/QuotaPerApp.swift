@@ -8,6 +8,7 @@ enum Main {
     private static let delegate = AppDelegate()   // NSApplication only keeps a weak reference
 
     static func main() {
+        signal(SIGPIPE, SIG_IGN)   // writing to a CLI that already exited must not kill the app
         let app = NSApplication.shared
         app.delegate = delegate
         app.setActivationPolicy(.accessory)

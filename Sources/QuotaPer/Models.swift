@@ -6,11 +6,15 @@ struct QuotaWindow: Identifiable, Codable {
     let label: String
     let pct: Double
     let reset: Date?
+    /// Rows that share a quota (an Antigravity model group) carry the group's name and, when known,
+    /// the models in it. The popover shows them under one heading.
+    let group: String?
+    let note: String?
 
-    private enum CodingKeys: String, CodingKey { case label, pct, reset }
+    private enum CodingKeys: String, CodingKey { case label, pct, reset, group, note }
 
-    init(label: String, pct: Double, reset: Date?) {
-        self.label = label; self.pct = pct; self.reset = reset
+    init(label: String, pct: Double, reset: Date?, group: String? = nil, note: String? = nil) {
+        self.label = label; self.pct = pct; self.reset = reset; self.group = group; self.note = note
     }
 
     /// Display name without the word "models": "Gemini Models · weekly" -> "Gemini · weekly".
@@ -43,6 +47,12 @@ func ago(_ date: Date) -> String {
     return m < 1 ? "just now" : m < 60 ? "\(m)m ago" : m < 1440 ? "\(m / 60)h ago" : "\(m / 1440)d ago"
 }
 
+/// "in <1m", "in 4m", "in 2h"
+func inTime(_ date: Date) -> String {
+    let m = Int((date.timeIntervalSinceNow / 60).rounded(.up))
+    return m < 1 ? "in <1m" : m < 60 ? "in \(m)m" : "in \(m / 60)h"
+}
+
 struct FetchResult {
     let windows: [QuotaWindow]
 }
@@ -52,20 +62,27 @@ struct ProviderState: Identifiable {
     var windows: [QuotaWindow] = []
     var error: String?
     var closed = false
+    /// The provider's app isn't open, so its quota is checked less often (the data is still current).
+    var idle = false
     var lastGood: Date?
+    /// When a rate-limited provider will be asked again.
+    var retryAt: Date?
 
     var isStale: Bool { error != nil && !windows.isEmpty }
 }
 
 enum ProviderError: LocalizedError {
     case notRunning
-    case rateLimited
+    /// HTTP 429. `retryAfter` comes from the server's Retry-After header when it sends one.
+    case rateLimited(retryAfter: TimeInterval?)
+    case unauthorized
     case message(String)
 
     var errorDescription: String? {
         switch self {
         case .notRunning: return "Not running"
-        case .rateLimited: return "Rate limited - retrying shortly"
+        case .rateLimited: return "Rate limited"
+        case .unauthorized: return "Not signed in"
         case .message(let m): return m
         }
     }

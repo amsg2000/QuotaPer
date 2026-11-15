@@ -114,10 +114,20 @@ final class PopoverController: NSViewController {
         if let sub = subtitle(state) { head.addArrangedSubview(label(sub, size: 10.5, secondary: true)) }
         s.addFilled(head)
 
-        for w in state.windows { s.addFilled(windowRow(w, dimmed: state.closed)) }
+        var group: String?
+        for w in state.windows {
+            if let g = w.group, g != group {
+                if group != nil, let last = s.arrangedSubviews.last { s.setCustomSpacing(16, after: last) }
+                s.addFilled(groupHeader(g, note: w.note))
+            }
+            group = w.group
+            s.addFilled(windowRow(w, dimmed: state.closed))
+        }
 
         if let err = state.error {
-            let text = "⚠︎ " + (state.isStale ? "\(err) (showing older data)" : err)
+            var text = "⚠︎ " + err
+            if let r = state.retryAt { text += " · next try \(inTime(r))" }
+            if state.isStale, let t = state.lastGood { text += " · showing data from \(ago(t))" }
             let l = NSTextField(wrappingLabelWithString: text)
             l.font = .systemFont(ofSize: 10.5)
             l.textColor = errorRed
@@ -128,9 +138,31 @@ final class PopoverController: NSViewController {
     }
 
     private func subtitle(_ state: ProviderState) -> String? {
-        guard state.closed else { return nil }
-        guard !state.windows.isEmpty, let t = state.lastGood else { return "Not running" }
-        return "Closed · seen \(ago(t))"
+        if state.closed {
+            guard !state.windows.isEmpty, let t = state.lastGood else { return "Not running" }
+            return "Closed · seen \(ago(t))"
+        }
+        if state.idle, state.error == nil, let t = state.lastGood {
+            return "App closed · updated \(ago(t)) · every 5 min"
+        }
+        return nil
+    }
+
+    /// Heading for rows that share one quota, with the models it covers underneath.
+    private func groupHeader(_ name: String, note: String?) -> NSView {
+        let v = NSStackView()
+        v.orientation = .vertical
+        v.alignment = .leading
+        v.spacing = 1
+        v.addArrangedSubview(label(name, size: 11.5, weight: .medium))
+        if let note, !note.isEmpty {
+            let l = NSTextField(wrappingLabelWithString: note)
+            l.font = .systemFont(ofSize: 10)
+            l.textColor = .secondaryLabelColor
+            l.preferredMaxLayoutWidth = popoverWidth - 28
+            v.addArrangedSubview(l)
+        }
+        return v
     }
 
     private func windowRow(_ w: QuotaWindow, dimmed: Bool) -> NSView {

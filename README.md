@@ -2,9 +2,9 @@
 
 A native macOS menu bar app (Swift, AppKit) that shows your remaining AI quota at a glance:
 
-- **Claude** (Claude Code login): 5-hour, 7-day and per-model weekly limits
-- **ChatGPT** (Codex login): 5-hour and 7-day limits
-- **Antigravity**: per-group quotas. While Antigravity (or Gemini) is open they come from its local server; when it is closed they come from `agy --print /usage --output-format json` (needs the `agy` CLI signed in). The last reading is kept if both fail.
+- **Claude** (Claude Code login): 5-hour, 7-day and per-model weekly limits. If the login has expired or the endpoint is rate limited, QuotaPer asks `claude -p /usage` instead (a local command that uses no tokens and refreshes the login; at most every 5 minutes).
+- **ChatGPT** (Codex login): 5-hour and 7-day limits, read from `codex app-server` (`account/rateLimits/read`, no tokens used) with the web endpoint as a fallback
+- **Antigravity**: per-group quotas, each group shown with the models it covers. While Antigravity (or Gemini) is open they come from its local server; when it is closed they come from `agy --print /usage --output-format json` (needs the `agy` CLI signed in). The last reading is kept if both fail.
 
 <p align="center"><a href="https://github.com/Abdulazizg1/QuotaPer/releases/download/v1.0.0/QuotaPer-1.0.0.dmg"><b>⬇ Download QuotaPer 1.0.0 (DMG)</b></a><br><sub>macOS 13+ · Apple Silicon and Intel</sub></p>
 
@@ -52,5 +52,6 @@ Without a Developer ID the build is ad-hoc signed, so users must right-click the
 
 ## Notes
 
-- Cloud endpoints are rate limited; QuotaPer refreshes every minute and
-  backs off automatically on HTTP 429. These are undocumented endpoints and may change.
+- Cloud endpoints are rate limited; QuotaPer refreshes every minute while the provider's app or
+  CLI is running and every 5 minutes while it is closed, and on HTTP 429 waits as long as the
+  server's Retry-After asks (or backs off up to 10 minutes). These are undocumented endpoints and may change.
