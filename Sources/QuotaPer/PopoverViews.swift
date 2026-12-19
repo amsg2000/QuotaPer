@@ -1,11 +1,53 @@
 import AppKit
 import Combine
 
-private let popoverWidth: CGFloat = 285
+// Popover metrics (points):
+//   width 360 · outer padding 12 · gap between cards 8 · gap cards → footer 10
+//   card: corner radius 16 (Glass.swift) · insets top 10 / sides 12 / bottom 12 · header → rows 7 · row gap 6
+//   header 13 pt semibold, centered · group header 11.5 pt medium · row label 12 pt · percentage 13 pt medium, monospaced digits
+//   time left 11 pt secondary, right aligned before the percentage column (as wide as "100%")
+//   Antigravity columns: equal width, 18 apart · footer: circular icon buttons 24 wide (Glass.swift);
+//   view mode: interval label (12 pt) + gear; edit mode: field 44 wide (12 pt, right aligned) + stepper
+//   + green confirm + red cancel
+private let popoverWidth: CGFloat = 360
+private let outerPad: CGFloat = 12
+private let cardGap: CGFloat = 8
+private let footerGap: CGFloat = 10
+private let cardInsets = NSEdgeInsets(top: 10, left: 12, bottom: 12, right: 12)
+private let columnGap: CGFloat = 18
+private let rowGap: CGFloat = 6
+private let percentFont = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+private let percentWidth = ceil(("100%" as NSString).size(withAttributes: [.font: percentFont]).width) + 4   // + label padding
 private let errorRed = NSColor(red: 0.90, green: 0.28, blue: 0.30, alpha: 1)
 
+/// Accessibility identifiers (also what the UI tests look for).
+enum PopoverID {
+    static let providerCard = "quotaper.card."        // + provider name
+    static let column = "quotaper.column."            // + group name
+    static let placeholder = "quotaper.placeholder"
+    static let row = "quotaper.row"
+    static let rowLabel = "quotaper.row.label"
+    static let rowReset = "quotaper.row.reset"
+    static let rowPercent = "quotaper.row.percent"
+    static let quit = "quotaper.footer.quit"
+    static let refresh = "quotaper.footer.refresh"
+    static let intervalField = "quotaper.footer.interval.field"
+    static let intervalStepper = "quotaper.footer.interval.stepper"
+    static let intervalLabel = "quotaper.footer.interval.label"
+    static let settings = "quotaper.footer.settings"
+    static let confirm = "quotaper.footer.confirm"
+    static let cancel = "quotaper.footer.cancel"
+}
+
+private extension NSView {
+    func tagged(_ id: String) -> Self {
+        identifier = NSUserInterfaceItemIdentifier(id)
+        return self
+    }
+}
+
 private extension NSStackView {
-    /// Adds `view` stretched to this stack's width (minus the stack's horizontal insets).
+    /// Adds `view` stretched to this stack's width (minus its horizontal insets).
     func addFilled(_ view: NSView) {
         addArrangedSubview(view)
         view.widthAnchor.constraint(equalTo: widthAnchor,
@@ -13,14 +55,39 @@ private extension NSStackView {
     }
 }
 
+private func vstack(spacing: CGFloat) -> NSStackView {
+    let s = NSStackView()
+    s.orientation = .vertical
+    s.alignment = .leading
+    s.spacing = spacing
+    return s
+}
+
 // MARK: - Popover content
 
 @MainActor
-final class PopoverController: NSViewController {
+final class PopoverController: NSViewController, NSTextFieldDelegate {
     private let store: QuotaStore
-    private let stack = NSStackView()
+    /// Rebuilt by `render()`; the footer next to it is built once.
+    private let cards = vstack(spacing: cardGap)
+    private let intervalField = NSTextField()
+    private let stepper = NSStepper()
+    private let intervalLabel = NSTextField(labelWithString: "")
+    /// Footer mode: read-only interval + gear (false), or field + stepper + confirm + cancel (true).
+    private var editingInterval = false
+    private lazy var gearButton = GlassButton(symbol: "gearshape", label: "Refresh interval") { [weak self] in
+        self?.beginEditingInterval()
+    }.tagged(PopoverID.settings)
+    private lazy var confirmButton = GlassButton(symbol: "checkmark", label: "Confirm", tint: .systemGreen) {
+        [weak self] in self?.confirmInterval()
+    }.tagged(PopoverID.confirm)
+    private lazy var cancelButton = GlassButton(symbol: "xmark", label: "Cancel", tint: .systemRed) {
+        [weak self] in self?.cancelIntervalEditing()
+    }.tagged(PopoverID.cancel)
     private var subscription: AnyCancellable?
     private var timer: Timer?
+    /// What the cards currently show; they are rebuilt only when this changes.
+    private var shown: [String]?
 
     init(store: QuotaStore) {
         self.store = store
@@ -31,17 +98,17 @@ final class PopoverController: NSViewController {
 
     override func loadView() {
         let root = NSView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 0
-        stack.edgeInsets = NSEdgeInsets(top: 6, left: 0, bottom: 6, right: 0)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(stack)
+        let outer = vstack(spacing: footerGap)
+        outer.edgeInsets = NSEdgeInsets(top: outerPad, left: outerPad, bottom: outerPad, right: outerPad)
+        outer.translatesAutoresizingMaskIntoConstraints = false
+        outer.addFilled(cards)
+        outer.addFilled(makeFooter())
+        root.addSubview(outer)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: root.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            outer.topAnchor.constraint(equalTo: root.topAnchor),
+            outer.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            outer.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            outer.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             root.widthAnchor.constraint(equalToConstant: popoverWidth),
         ])
         view = root
@@ -50,7 +117,7 @@ final class PopoverController: NSViewController {
 
     override func viewDidAppear() {
         super.viewDidAppear()
-        // Live updates while open: data changes, and relative times ("Resets 1h") tick over.
+        // Live updates while open: data changes, and relative times ("Resets in 1h") tick over.
         subscription = store.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.render() }
         }
@@ -66,139 +133,337 @@ final class PopoverController: NSViewController {
         timer = nil
     }
 
-    private func render() {
-        for v in stack.arrangedSubviews {
-            stack.removeArrangedSubview(v)
+    /// Everything visible in the cards (tooltips included), as text.
+    private var snapshot: [String] {
+        store.states.flatMap { s in
+            [s.id, "\(s.closed)", s.error ?? "", statusNote(s) ?? ""] + s.windows.flatMap { w in
+                [w.label, "\(Int(w.pct.rounded()))", w.resetText ?? "", w.group ?? "", w.note ?? ""]
+            }
+        }
+    }
+
+    /// Syncs the footer controls and rebuilds the cards if anything they show has changed: glass views
+    /// are costly to build, and the store publishes far more often than the visible text changes.
+    func render() {
+        syncFooter()
+        let now = snapshot
+        guard now != shown else { return }
+        shown = now
+
+        for v in cards.arrangedSubviews {
+            cards.removeArrangedSubview(v)
             v.removeFromSuperview()
         }
-        for (i, state) in store.states.enumerated() {
-            if i > 0 { stack.addFilled(separator()) }
-            stack.addFilled(section(state))
-        }
-        stack.addFilled(separator())
-        stack.addFilled(refreshRow())
-        stack.addFilled(separator())
-        stack.addFilled(MenuRow(title: "Quit QuotaPer") { NSApplication.shared.terminate(nil) })
+
+        let topWidth = (popoverWidth - 2 * outerPad - cardGap) / 2
+        let top = NSStackView(views: [providerCard("Claude", width: topWidth),
+                                      providerCard("ChatGPT", width: topWidth)])
+        top.orientation = .horizontal
+        top.alignment = .top
+        top.distribution = .fillEqually
+        top.spacing = cardGap
+        top.arrangedSubviews[0].heightAnchor.constraint(equalTo: top.arrangedSubviews[1].heightAnchor).isActive = true
+        cards.addFilled(top)
+        cards.addFilled(antigravityCard(width: popoverWidth - 2 * outerPad))
+
         view.layoutSubtreeIfNeeded()
         preferredContentSize = NSSize(width: popoverWidth, height: view.fittingSize.height)
     }
 
-    private func refreshRow() -> NSView {
-        var trailing: NSView?
-        if store.refreshing {
-            let spinner = NSProgressIndicator()
-            spinner.style = .spinning
-            spinner.controlSize = .small
-            spinner.startAnimation(nil)
-            trailing = spinner
-        } else if let t = store.lastUpdate {
-            trailing = Pill(text: "Updated \(ago(t))")
-        }
-        return MenuRow(title: "Refresh", trailing: trailing) { [store] in
-            Task { await store.refresh(force: true) }
-        }
+    // MARK: Provider cards
+
+    private func state(_ id: String) -> ProviderState {
+        store.states.first { $0.id == id } ?? ProviderState(id: id)
     }
 
-    private func section(_ state: ProviderState) -> NSView {
-        let s = NSStackView()
-        s.orientation = .vertical
-        s.alignment = .leading
-        s.spacing = 10
-        s.edgeInsets = NSEdgeInsets(top: 9, left: 14, bottom: 9, right: 14)
+    /// Claude and ChatGPT: centered name, then Weekly / 5-hour (and any other) rows.
+    private func providerCard(_ id: String, width: CGFloat) -> GlassCard {
+        let state = state(id)
+        let body = vstack(spacing: 7)
+        body.addFilled(header(id, tooltip: statusNote(state)))
+        let rows = vstack(spacing: 6)
+        if state.windows.isEmpty {
+            rows.addFilled(placeholder(for: state))
+        } else {
+            let inner = width - cardInsets.left - cardInsets.right
+            for w in ordered(state.windows) { rows.addFilled(quotaRow(w, width: inner, dimmed: state.closed)) }
+        }
+        body.addFilled(rows)
+        if let err = state.error { body.addFilled(errorLabel(err, width: width)) }
+        return GlassCard(content: body, insets: cardInsets).tagged(PopoverID.providerCard + id)
+    }
 
-        let head = NSStackView()
-        head.orientation = .vertical
-        head.alignment = .leading
-        head.spacing = 1
-        head.addArrangedSubview(label(state.id, size: 13, weight: .semibold))
-        if let sub = subtitle(state) { head.addArrangedSubview(label(sub, size: 10.5, secondary: true)) }
-        s.addFilled(head)
+    /// Antigravity: full width, one equal column per distinct group (order of first appearance).
+    private func antigravityCard(width: CGFloat) -> GlassCard {
+        let state = state("Antigravity")
+        let body = vstack(spacing: 7)
+        body.addFilled(header("Antigravity", tooltip: statusNote(state)))
 
-        var group: String?
+        var groups: [(name: String, windows: [QuotaWindow])] = []
         for w in state.windows {
-            if let g = w.group, g != group {
-                if group != nil, let last = s.arrangedSubviews.last { s.setCustomSpacing(16, after: last) }
-                s.addFilled(groupHeader(g, note: w.note))
+            let g = w.group ?? "Quota"
+            if let i = groups.firstIndex(where: { $0.name == g }) {
+                groups[i].windows.append(w)
+            } else {
+                groups.append((g, [w]))
             }
-            group = w.group
-            s.addFilled(windowRow(w, dimmed: state.closed))
         }
 
-        if let err = state.error {
-            var text = "⚠︎ " + err
-            if let r = state.retryAt { text += " · next try \(inTime(r))" }
-            if state.isStale, let t = state.lastGood { text += " · showing data from \(ago(t))" }
-            let l = NSTextField(wrappingLabelWithString: text)
-            l.font = .systemFont(ofSize: 10.5)
-            l.textColor = errorRed
-            l.preferredMaxLayoutWidth = popoverWidth - 28
-            s.addFilled(l)
+        let columns = NSStackView()
+        columns.orientation = .horizontal
+        columns.alignment = .top
+        columns.distribution = .fillEqually
+        columns.spacing = columnGap
+        let inner = width - cardInsets.left - cardInsets.right
+        let columnWidth = (inner - columnGap * CGFloat(max(groups.count - 1, 0))) / CGFloat(max(groups.count, 1))
+        if groups.isEmpty {
+            columns.addArrangedSubview(placeholder(for: state))
         }
-        return s
+        for g in groups {
+            let col = vstack(spacing: 6).tagged(PopoverID.column + g.name)
+            let head = label(g.name, size: 11.5, weight: .medium)
+            head.alignment = .center
+            head.toolTip = g.windows.compactMap(\.note).first(where: { !$0.isEmpty })
+            col.addFilled(head)
+            for w in ordered(g.windows) { col.addFilled(quotaRow(w, width: columnWidth, dimmed: state.closed)) }
+            columns.addArrangedSubview(col)
+        }
+        body.addFilled(columns)
+        if let err = state.error { body.addFilled(errorLabel(err, width: width)) }
+        return GlassCard(content: body, insets: cardInsets).tagged(PopoverID.providerCard + "Antigravity")
     }
 
-    private func subtitle(_ state: ProviderState) -> String? {
+    private func header(_ name: String, tooltip: String?) -> NSTextField {
+        let l = label(name, size: 13, weight: .semibold)
+        l.alignment = .center
+        l.toolTip = tooltip
+        return l
+    }
+
+    /// "Not running" / "Closed · seen 5m ago" / "Idle · …" / "Showing 3m ago" — as the header's tooltip.
+    private func statusNote(_ state: ProviderState) -> String? {
         if state.closed {
             guard !state.windows.isEmpty, let t = state.lastGood else { return "Not running" }
             return "Closed · seen \(ago(t))"
         }
-        if state.idle, state.error == nil, let t = state.lastGood {
-            return "App closed · updated \(ago(t)) · every 5 min"
-        }
+        if state.idle, state.error == nil, let t = state.lastGood { return "Idle · \(ago(t))" }
+        if state.isStale, let t = state.lastGood { return "Showing \(ago(t))" }
         return nil
     }
 
-    /// Heading for rows that share one quota, with the models it covers underneath.
-    private func groupHeader(_ name: String, note: String?) -> NSView {
-        let v = NSStackView()
-        v.orientation = .vertical
-        v.alignment = .leading
-        v.spacing = 1
-        v.addArrangedSubview(label(name, size: 11.5, weight: .medium))
-        if let note, !note.isEmpty {
-            let l = NSTextField(wrappingLabelWithString: note)
-            l.font = .systemFont(ofSize: 10)
-            l.textColor = .secondaryLabelColor
-            l.preferredMaxLayoutWidth = popoverWidth - 28
-            v.addArrangedSubview(l)
-        }
-        return v
+    private func placeholder(for state: ProviderState) -> NSTextField {
+        let text = state.closed ? "Not running" : state.error != nil ? "No data" : "Waiting…"
+        let l = label(text, size: 11, secondary: true).tagged(PopoverID.placeholder)
+        l.alignment = .center
+        return l
     }
 
-    private func windowRow(_ w: QuotaWindow, dimmed: Bool) -> NSView {
-        let title = label(w.title, size: 12)
+    private func errorLabel(_ text: String, width: CGFloat) -> NSTextField {
+        let l = NSTextField(wrappingLabelWithString: "⚠︎ " + text)
+        l.font = .systemFont(ofSize: 10.5)
+        l.textColor = errorRed
+        l.maximumNumberOfLines = 4
+        l.preferredMaxLayoutWidth = width - cardInsets.left - cardInsets.right
+        return l
+    }
+
+    // MARK: Rows
+
+    /// View-only labels: the providers' own wording is shortened, anything else is shown as is.
+    nonisolated static func displayLabel(_ label: String) -> String {
+        switch label {
+        case "5-hour limit": return "5-hour"
+        case "Weekly · all models": return "Weekly"
+        default: return label
+        }
+    }
+
+    /// Weekly first, then 5-hour, then everything else (stable within each rank).
+    private func ordered(_ windows: [QuotaWindow]) -> [QuotaWindow] {
+        func rank(_ w: QuotaWindow) -> Int {
+            switch Self.displayLabel(w.label) {
+            case "Weekly": return 0
+            case "5-hour": return 1
+            default: return 2
+            }
+        }
+        return windows.enumerated()
+            .sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }
+            .map(\.element)
+    }
+
+    private func resetTip(_ w: QuotaWindow) -> String {
+        guard let left = w.resetText else { return "Reset time unknown" }
+        return left == "now" ? "Resets now" : "Resets in \(left)"
+    }
+
+    /// Label left, then the time left until the reset, then the percentage. In a row too narrow for all
+    /// three (`width`), the time is left out; the tooltip always has it.
+    private func quotaRow(_ w: QuotaWindow, width: CGFloat, dimmed: Bool) -> NSView {
+        let tip = resetTip(w)
+
+        let title = label(Self.displayLabel(w.label), size: 12).tagged(PopoverID.rowLabel)
         title.setContentHuggingPriority(.defaultLow, for: .horizontal)
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let value = label("\(Int(w.pct.rounded()))% · Resets \(w.resetShort)", size: 11, secondary: true)
-        value.setContentCompressionResistancePriority(.required, for: .horizontal)
+        title.toolTip = tip
 
-        value.setContentHuggingPriority(.required, for: .horizontal)
-        let top = NSStackView(views: [title, value])
-        top.orientation = .horizontal
-        top.distribution = .fill
-        top.spacing = 8
+        let pct = label("\(Int(w.pct.rounded()))%", size: 13, weight: .medium).tagged(PopoverID.rowPercent)
+        pct.font = percentFont
+        pct.widthAnchor.constraint(greaterThanOrEqualToConstant: percentWidth).isActive = true
+        pct.textColor = w.pct >= 70 ? w.color : .labelColor
+        pct.alignment = .right
+        pct.setContentHuggingPriority(.required, for: .horizontal)
+        pct.setContentCompressionResistancePriority(.required, for: .horizontal)
+        pct.toolTip = tip
 
-        let bar = UsageBar(pct: w.pct, color: w.color)
-        bar.alphaValue = dimmed ? 0.5 : 1
+        var views = [title, pct]
+        if let left = w.resetText {
+            let time = label(left, size: 11, secondary: true).tagged(PopoverID.rowReset)
+            time.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            time.alignment = .right
+            time.setContentHuggingPriority(.required, for: .horizontal)
+            time.setContentCompressionResistancePriority(.required, for: .horizontal)
+            time.toolTip = tip
+            let needed = title.intrinsicContentSize.width + time.intrinsicContentSize.width + percentWidth + 2 * rowGap
+            if needed <= width { views.insert(time, at: 1) }
+        }
 
-        let row = NSStackView()
-        row.orientation = .vertical
-        row.alignment = .leading
-        row.spacing = 5
-        row.addFilled(top)
-        row.addFilled(bar)
+        let row = NSStackView(views: views).tagged(PopoverID.row)
+        row.orientation = .horizontal
+        row.alignment = .firstBaseline
+        row.distribution = .fill
+        row.spacing = rowGap
+        row.alphaValue = dimmed ? 0.7 : 1
+        row.toolTip = tip
         return row
     }
 
-    private func separator() -> NSView {
-        let box = NSBox()
-        box.boxType = .separator
-        let wrap = NSStackView()
-        wrap.orientation = .vertical
-        wrap.alignment = .leading
-        wrap.edgeInsets = NSEdgeInsets(top: 2, left: 12, bottom: 2, right: 12)
-        wrap.addFilled(box)
-        return wrap
+    // MARK: Footer (built once)
+
+    private func makeFooter() -> NSView {
+        let quit = GlassButton(symbol: "power", label: "Quit") { NSApplication.shared.terminate(nil) }
+            .tagged(PopoverID.quit)
+        quit.toolTip = "Quit QuotaPer"
+        let refresh = GlassButton(symbol: "arrow.clockwise", label: "Refresh") { [store] in
+            Task { await store.refresh(force: true) }
+        }.tagged(PopoverID.refresh)
+        refresh.toolTip = "Refresh now"
+        gearButton.toolTip = "Edit refresh interval"
+        confirmButton.toolTip = "Confirm refresh interval"
+        cancelButton.toolTip = "Cancel editing"
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        intervalLabel.identifier = NSUserInterfaceItemIdentifier(PopoverID.intervalLabel)
+        intervalLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        intervalLabel.textColor = .secondaryLabelColor
+        intervalLabel.toolTip = "Refresh interval in seconds"
+        intervalLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        intervalField.identifier = NSUserInterfaceItemIdentifier(PopoverID.intervalField)
+        intervalField.isEditable = true
+        intervalField.isBezeled = true
+        intervalField.bezelStyle = .roundedBezel
+        intervalField.controlSize = .small
+        intervalField.alignment = .right
+        intervalField.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        intervalField.cell?.sendsActionOnEndEditing = false   // Return confirms; leaving the field does not
+        intervalField.target = self
+        intervalField.action = #selector(intervalFieldReturned)
+        intervalField.delegate = self
+        intervalField.toolTip = "Refresh interval in seconds"
+        intervalField.translatesAutoresizingMaskIntoConstraints = false
+        intervalField.widthAnchor.constraint(equalToConstant: 44).isActive = true
+
+        stepper.identifier = NSUserInterfaceItemIdentifier(PopoverID.intervalStepper)
+        stepper.minValue = Double(QuotaStore.refreshIntervalRange.lowerBound)
+        stepper.maxValue = Double(QuotaStore.refreshIntervalRange.upperBound)
+        stepper.increment = 1
+        stepper.valueWraps = false
+        stepper.controlSize = .small
+        stepper.target = self
+        stepper.action = #selector(stepperChanged)
+        stepper.toolTip = "Refresh interval in seconds"
+
+        let row = NSStackView(views: [quit, refresh, spacer, intervalLabel, gearButton,
+                                      intervalField, stepper, confirmButton, cancelButton])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.distribution = .fill
+        row.spacing = 6
+        row.setCustomSpacing(2, after: intervalField)
+        for b in [quit, refresh, gearButton, confirmButton, cancelButton] {
+            b.setContentHuggingPriority(.required, for: .horizontal)
+        }
+
+        setEditingInterval(false)
+        syncFooter()
+        return row
+    }
+
+    /// Shows the view-mode controls (label, gear) or the edit-mode ones (field, stepper, confirm, cancel);
+    /// the hidden ones leave the layout and the key-view loop.
+    private func setEditingInterval(_ editing: Bool) {
+        editingInterval = editing
+        for v in [intervalLabel, gearButton] as [NSView] { v.isHidden = editing }
+        for v in [intervalField, stepper, confirmButton, cancelButton] as [NSView] { v.isHidden = !editing }
+    }
+
+    /// Mirrors the store into the footer; the field and stepper are left alone while the interval is being edited.
+    private func syncFooter() {
+        intervalLabel.stringValue = "\(store.refreshInterval)s"
+        guard !editingInterval else { return }
+        intervalField.stringValue = "\(store.refreshInterval)"
+        stepper.integerValue = store.refreshInterval
+    }
+
+    private func beginEditingInterval() {
+        intervalField.stringValue = "\(store.refreshInterval)"
+        stepper.integerValue = store.refreshInterval
+        setEditingInterval(true)
+        if view.window != nil { intervalField.selectText(nil) }   // focus with the number selected
+    }
+
+    /// Applies the field's text (clamped; non-numeric keeps the current interval) and leaves edit mode.
+    func confirmInterval() {
+        guard editingInterval else { return }
+        store.setRefreshInterval(intervalField.stringValue)
+        endEditingInterval()
+    }
+
+    /// Discards the pending edit and leaves edit mode.
+    func cancelIntervalEditing() {
+        guard editingInterval else { return }
+        endEditingInterval()
+    }
+
+    private func endEditingInterval() {
+        view.window?.makeFirstResponder(nil)
+        setEditingInterval(false)
+        syncFooter()
+    }
+
+    /// Stepper: only changes the pending value in the field; the store changes on confirm.
+    @objc private func stepperChanged() {
+        intervalField.stringValue = "\(stepper.integerValue)"
+    }
+
+    @objc private func intervalFieldReturned() { confirmInterval() }
+
+    func controlTextDidChange(_ obj: Notification) {
+        if let n = Int(intervalField.stringValue.trimmingCharacters(in: .whitespaces)) { stepper.integerValue = n }
+    }
+
+    /// Return in the field confirms and Escape cancels. Both are handled here (returning true) so AppKit
+    /// does not re-select the field after it has been hidden.
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        switch selector {
+        case #selector(NSResponder.insertNewline(_:)): confirmInterval()
+        case #selector(NSResponder.cancelOperation(_:)): cancelIntervalEditing()
+        default: return false
+        }
+        return true
     }
 }
 
@@ -208,114 +473,6 @@ private func label(_ text: String, size: CGFloat, weight: NSFont.Weight = .regul
     l.font = .systemFont(ofSize: size, weight: weight)
     l.textColor = secondary ? .secondaryLabelColor : .labelColor
     l.lineBreakMode = .byTruncatingTail
+    l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     return l
-}
-
-// MARK: - Building blocks
-
-final class UsageBar: NSView {
-    private let pct: Double
-    private let color: NSColor
-
-    init(pct: Double, color: NSColor) {
-        self.pct = pct
-        self.color = color
-        super.init(frame: .zero)
-    }
-
-    required init?(coder: NSCoder) { fatalError("not used") }
-
-    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 5) }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let h = bounds.height
-        let radius = h / 2
-        NSColor.labelColor.withAlphaComponent(0.14).setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
-        let w = max(h, bounds.width * min(max(pct, 0), 100) / 100)
-        color.setFill()
-        NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: w, height: h), xRadius: radius, yRadius: radius).fill()
-    }
-}
-
-final class Pill: NSView {
-    init(text: String) {
-        super.init(frame: .zero)
-        wantsLayer = true
-        let l = label(text, size: 10.5, weight: .semibold, secondary: true)
-        l.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(l)
-        NSLayoutConstraint.activate([
-            l.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            l.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            l.topAnchor.constraint(equalTo: topAnchor, constant: 3),
-            l.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3),
-        ])
-    }
-
-    required init?(coder: NSCoder) { fatalError("not used") }
-
-    override func layout() {
-        super.layout()
-        layer?.cornerRadius = bounds.height / 2
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.12).cgColor
-        }
-    }
-}
-
-/// A clickable menu-style row with a hover highlight.
-final class MenuRow: NSView {
-    private let action: () -> Void
-    private let highlight = NSView()
-
-    init(title: String, trailing: NSView? = nil, action: @escaping () -> Void) {
-        self.action = action
-        super.init(frame: .zero)
-
-        highlight.wantsLayer = true
-        highlight.layer?.cornerRadius = 6
-        highlight.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(highlight)
-
-        let titleLabel = label(title, size: 12)
-        titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        trailing?.setContentHuggingPriority(.required, for: .horizontal)
-        let row = NSStackView(views: [titleLabel] + (trailing.map { [$0] } ?? []))
-        row.orientation = .horizontal
-        row.distribution = .fill
-        row.edgeInsets = NSEdgeInsets(top: 4, left: 9, bottom: 4, right: 9)
-        row.translatesAutoresizingMaskIntoConstraints = false
-        highlight.addSubview(row)
-
-        NSLayoutConstraint.activate([
-            highlight.topAnchor.constraint(equalTo: topAnchor),
-            highlight.bottomAnchor.constraint(equalTo: bottomAnchor),
-            highlight.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            highlight.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            row.topAnchor.constraint(equalTo: highlight.topAnchor),
-            row.bottomAnchor.constraint(equalTo: highlight.bottomAnchor),
-            row.leadingAnchor.constraint(equalTo: highlight.leadingAnchor),
-            row.trailingAnchor.constraint(equalTo: highlight.trailingAnchor),
-        ])
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-                                       owner: self, userInfo: nil))
-    }
-
-    required init?(coder: NSCoder) { fatalError("not used") }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func mouseEntered(with event: NSEvent) { setHighlighted(true) }
-    override func mouseExited(with event: NSEvent) { setHighlighted(false) }
-
-    override func mouseUp(with event: NSEvent) {
-        if bounds.contains(convert(event.locationInWindow, from: nil)) { action() }
-    }
-
-    private func setHighlighted(_ on: Bool) {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            highlight.layer?.backgroundColor = on ? NSColor.labelColor.withAlphaComponent(0.12).cgColor : nil
-        }
-    }
 }

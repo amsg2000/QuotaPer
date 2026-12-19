@@ -8,8 +8,32 @@ final class QuotaStore: ObservableObject {
         ProviderState(id: "ChatGPT"),
         ProviderState(id: "Antigravity"),
     ]
-    @Published var lastUpdate: Date?
-    @Published var refreshing = false
+    private var refreshing = false
+
+    static let defaultRefreshInterval = 100
+    static let refreshIntervalRange = 15...3600
+    private static let refreshIntervalKey = "refreshInterval"
+
+    /// Seconds between fetches while a provider is in use; clamped to `refreshIntervalRange`,
+    /// persisted, and applied at once (the schedule is reset on every change).
+    @Published var refreshInterval: Int {
+        didSet {
+            let clamped = Self.clamp(refreshInterval)
+            if clamped != refreshInterval { refreshInterval = clamped; return }
+            defaults.set(clamped, forKey: Self.refreshIntervalKey)
+            nextAllowed.removeAll()
+        }
+    }
+
+    private static func clamp(_ v: Int) -> Int {
+        min(max(v, refreshIntervalRange.lowerBound), refreshIntervalRange.upperBound)
+    }
+
+    /// Applies a typed value; empty or non-numeric text keeps the current interval.
+    func setRefreshInterval(_ text: String) {
+        guard let v = Int(text.trimmingCharacters(in: .whitespaces)) else { return }
+        refreshInterval = v
+    }
 
     private let fetchers: [String: () async throws -> FetchResult] = [
         "Claude": fetchClaude,
@@ -17,17 +41,23 @@ final class QuotaStore: ObservableObject {
         "Antigravity": fetchAntigravity,
     ]
 
-    // Seconds between fetches. The cloud endpoints rate-limit aggressively, so while a provider's app
-    // is closed (nothing on this Mac is using its quota) it is checked less often.
-    private let activeInterval: TimeInterval = 60
-    private let idleInterval: TimeInterval = 300
-    private var nextAllowed: [String: Date] = [:]
-    private var backoff: [String: TimeInterval] = [:]
+    // Seconds between fetches. While a provider's app or CLI is closed, nothing on this Mac is
+    // using its quota, so it is checked less often (never faster than every 300 s).
+    private(set) var nextAllowed: [String: Date] = [:]
     private var active: [String: Bool] = [:]
+    private let defaults: UserDefaults
 
-    /// Ring fill: the main usage of the first provider that has data (Claude, then ChatGPT, ...).
-    var iconProgress: Double? {
-        states.compactMap { $0.windows.first?.pct }.first.map { $0 / 100 }
+    func pollInterval(idle: Bool) -> TimeInterval {
+        idle ? max(TimeInterval(refreshInterval), 300) : TimeInterval(refreshInterval)
+    }
+
+    func schedule(_ name: String, idle: Bool) {
+        nextAllowed[name] = Date().addingTimeInterval(pollInterval(idle: idle))
+    }
+
+    /// Ring fill: one progress value per provider (nil when it has no reading yet).
+    var iconProgress: [Double?] {
+        states.map { $0.windows.first.map { $0.pct / 100 } }
     }
 
     private struct Cached: Codable {
@@ -36,17 +66,20 @@ final class QuotaStore: ObservableObject {
     }
 
     private func loadCache(_ name: String) -> Cached? {
-        UserDefaults.standard.data(forKey: "cache.\(name)")
+        defaults.data(forKey: "cache.\(name)")
             .flatMap { try? JSONDecoder().decode(Cached.self, from: $0) }
     }
 
     private func saveCache(_ name: String, _ r: FetchResult) {
         let c = Cached(windows: r.windows, at: Date())
-        if let data = try? JSONEncoder().encode(c) { UserDefaults.standard.set(data, forKey: "cache.\(name)") }
+        if let data = try? JSONEncoder().encode(c) { defaults.set(data, forKey: "cache.\(name)") }
     }
 
-    init(autoRefresh: Bool = true) {
-        // Show the last known values immediately (and keep them when a provider is closed or offline).
+    init(autoRefresh: Bool = true, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let stored = defaults.object(forKey: Self.refreshIntervalKey) as? Int
+        refreshInterval = Self.clamp(stored ?? Self.defaultRefreshInterval)
+        // Show the last known values immediately (and keep them while a provider is offline).
         for i in states.indices {
             if let c = loadCache(states[i].id) {
                 states[i].windows = c.windows.filter(\.isCurrent)
@@ -72,10 +105,9 @@ final class QuotaStore: ObservableObject {
             if now, active[name] == false {
                 // The app was just opened (and has likely refreshed its login): check right away.
                 nextAllowed[name] = nil
-                backoff[name] = nil
             }
             active[name] = now
-            if let i = states.firstIndex(where: { $0.id == name }) { states[i].idle = !now }
+            if let i = states.firstIndex(where: { $0.id == name }), states[i].idle == now { states[i].idle = !now }
         }
 
         await withTaskGroup(of: Void.self) { group in
@@ -90,43 +122,30 @@ final class QuotaStore: ObservableObject {
             }
             await group.waitForAll()
         }
-        lastUpdate = Date()
     }
 
     private func apply(_ name: String, _ result: Result<FetchResult, Error>) {
         guard let i = states.firstIndex(where: { $0.id == name }) else { return }
-        let interval = active[name] == false ? idleInterval : activeInterval
-        states[i].retryAt = nil
+        var state = states[i]   // changed as a copy, so one result publishes once
         switch result {
         case .success(let r):
-            states[i].windows = r.windows
-            states[i].error = nil
-            states[i].closed = false
-            states[i].lastGood = Date()
+            state.windows = r.windows
+            state.error = nil
+            state.closed = false
+            state.lastGood = Date()
             saveCache(name, r)
-            backoff[name] = nil
-            nextAllowed[name] = Date().addingTimeInterval(interval)
         case .failure(let e):
             if case ProviderError.notRunning = e {
-                // Provider app is closed: keep showing its last known (still current) quotas.
-                states[i].windows = loadCache(name)?.windows.filter(\.isCurrent) ?? []
-                states[i].error = nil
-                states[i].closed = true
-                nextAllowed[name] = Date().addingTimeInterval(interval)
+                // No CLI to ask: keep showing its last known (still current) quotas.
+                state.windows = loadCache(name)?.windows.filter(\.isCurrent) ?? []
+                state.error = nil
+                state.closed = true
             } else {
-                if case ProviderError.rateLimited(let after) = e {
-                    // Wait as long as the server asks; without a Retry-After: 1m, 2m, 4m ... capped at 10m.
-                    let wait = after.map { min(max($0, 30), 3600) } ?? min((backoff[name] ?? 30) * 2, 600)
-                    backoff[name] = wait
-                    let next = Date().addingTimeInterval(wait + .random(in: 0...15))
-                    nextAllowed[name] = next
-                    states[i].retryAt = next
-                } else {
-                    nextAllowed[name] = Date().addingTimeInterval(interval)
-                }
-                states[i].error = e.localizedDescription   // keep last good windows (shown as stale)
-                states[i].closed = false
+                state.error = e.localizedDescription   // keep last good windows (shown as stale)
+                state.closed = false
             }
         }
+        states[i] = state
+        schedule(name, idle: active[name] == false)
     }
 }

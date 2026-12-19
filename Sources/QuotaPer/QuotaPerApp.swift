@@ -24,7 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let popover = NSPopover()
     private var iconSubscription: AnyCancellable?
-    private var shownProgress: Int?
+    private var shownProgress: [Int?]?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         popover.behavior = .transient
@@ -37,10 +37,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func updateIcon() {
         let progress = store.iconProgress
-        let key = progress.map { Int(($0 * 100).rounded()) }
+        let key = progress.map { $0.map { Int(($0 * 100).rounded()) } }
         guard key != shownProgress || statusItem.button?.image == nil else { return }
         shownProgress = key
-        statusItem.button?.image = ringIcon(progress: progress)
+        statusItem.button?.image = ringIcon(progresses: progress)
     }
 
     @objc private func togglePopover() {
